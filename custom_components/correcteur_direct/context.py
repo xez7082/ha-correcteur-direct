@@ -18,6 +18,10 @@ RE_CHEMIN = re.compile(
     r"(/(?:config|homeassistant)/[^\s,'\"()\]]+\.ya?ml)(?:\"?,?\s*(?:line|ligne)\s*(\d+))?",
     re.I,
 )
+# Chemins relatifs à /config : « at packages/energie.yaml, line 12 »
+RE_CHEMIN_RELATIF = re.compile(
+    r"(?<![\w./-])((?:[\w.-]+/)*[\w.-]+\.ya?ml)[\"']?,?\s*(?:line|ligne)\s*(\d+)", re.I
+)
 RE_LOGGER = re.compile(r"^(?:homeassistant\.components|custom_components)\.([a-z0-9_]+)")
 
 # Dossiers lus seulement s'ils sont cités par l'erreur elle-même
@@ -105,12 +109,50 @@ def _fichiers_yaml(racine: Path) -> list[Path]:
     return trouves
 
 
-def _chercher(racine: Path, termes: list[str]) -> list[dict[str, Any]]:
-    """Cherche les termes dans les YAML et renvoie des extraits avec leurs lignes."""
-    if not termes:
-        return []
-    extraits: list[dict[str, Any]] = []
-    deja: set[tuple[str, int]] = set()
+def _extrait(rel: str, lignes: list[str], i: int) -> dict[str, Any]:
+    debut = max(0, i - LIGNES_AUTOUR)
+    fin = min(len(lignes), i + LIGNES_AUTOUR + 1)
+    return {
+        "fichier": rel,
+        "ligne": i + 1,
+        "debut": debut + 1,
+        "fin": fin,
+        "texte": "\n".join(lignes[debut:fin])[:3000],
+    }
+
+
+def fichiers_cites(racine: Path, texte: str) -> list[dict[str, Any]]:
+    """Fichiers nommés par l'erreur elle-même, avec un extrait si leur lecture est permise."""
+    trouves: dict[str, dict[str, Any]] = {}
+    cites = [
+        (re.sub(r"^/(?:config|homeassistant)/", "", m.group(1), flags=re.I), m.group(2))
+        for m in RE_CHEMIN.finditer(texte)
+    ] + [(m.group(1), m.group(2)) for m in RE_CHEMIN_RELATIF.finditer(texte)]
+    base = racine.resolve()
+    for rel, numero in cites:
+        chemin = racine / rel
+        reel = chemin.resolve()
+        if str(chemin) in trouves or base not in reel.parents:
+            continue
+        ligne = int(numero) if numero else None
+        fiche = trouves[str(chemin)] = {"chemin": str(chemin), "ligne": ligne, "extrait": None}
+        dossiers = reel.relative_to(base).parts[:-1]
+        if (
+            ligne is None or reel.name in FICHIERS_EXCLUS
+            or any(d in DOSSIERS_EXCLUS or d.startswith(".") for d in dossiers)
+        ):
+            continue
+        try:
+            if reel.stat().st_size <= TAILLE_MAX_FICHIER:
+                lignes = reel.read_text(encoding="utf-8", errors="replace").splitlines()
+                if 1 <= ligne <= len(lignes):
+                    fiche["extrait"] = _extrait(rel, lignes, ligne - 1)
+        except OSError:
+            continue
+    return list(trouves.values())
+
+
+def lire_yaml(racine: Path) -> dict[Path, str]:
     contenus: dict[Path, str] = {}
     for chemin in _fichiers_yaml(racine):
         try:
@@ -118,6 +160,20 @@ def _chercher(racine: Path, termes: list[str]) -> list[dict[str, Any]]:
                 contenus[chemin] = chemin.read_text(encoding="utf-8", errors="replace")
         except OSError:
             continue
+    return contenus
+
+
+def _chercher(
+    racine: Path, termes: list[str], texte_erreur: str, contenus: dict[Path, str] | None = None
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    """Retourne (fichiers cités par l'erreur, extraits YAML utiles)."""
+    cites = fichiers_cites(racine, texte_erreur)
+    extraits = [c["extrait"] for c in cites if c["extrait"]][:EXTRAITS_MAX]
+    if not termes or len(extraits) >= EXTRAITS_MAX:
+        return cites, extraits
+    deja: set[tuple[str, int]] = {(x["fichier"], x["ligne"] - 1) for x in extraits}
+    if contenus is None:
+        contenus = lire_yaml(racine)
     for terme in termes:  # les termes les plus précis d'abord
         for chemin, texte in contenus.items():
             if terme not in texte:
@@ -130,28 +186,23 @@ def _chercher(racine: Path, termes: list[str]) -> list[dict[str, Any]]:
                 if any(f == rel and abs(l - i) <= LIGNES_AUTOUR for f, l in deja):
                     continue
                 deja.add((rel, i))
-                debut = max(0, i - LIGNES_AUTOUR)
-                fin = min(len(lignes), i + LIGNES_AUTOUR + 1)
-                extraits.append(
-                    {
-                        "fichier": rel,
-                        "ligne": i + 1,
-                        "debut": debut + 1,
-                        "fin": fin,
-                        "texte": "\n".join(lignes[debut:fin])[:3000],
-                    }
-                )
+                extraits.append(_extrait(rel, lignes, i))
                 break  # une occurrence par fichier et par terme
             if len(extraits) >= EXTRAITS_MAX:
-                return extraits
-    return extraits
+                return cites, extraits
+    return cites, extraits
 
 
-async def collecter_contexte(hass: HomeAssistant, probleme: dict[str, Any]) -> dict[str, Any]:
+async def collecter_contexte(
+    hass: HomeAssistant, probleme: dict[str, Any], contenus: dict[Path, str] | None = None
+) -> dict[str, Any]:
     """Rassemble ce que Mistral doit savoir sur l'erreur (non masqué)."""
     entites, termes = _termes(hass, probleme)
     racine = Path(hass.config.config_dir)
-    extraits = await hass.async_add_executor_job(_chercher, racine, termes)
+    texte = f"{probleme.get('message', '')}\n{probleme.get('exception') or ''}"
+    cites, extraits = await hass.async_add_executor_job(
+        _chercher, racine, termes, texte, contenus
+    )
 
     etats = []
     for eid in entites:
@@ -172,15 +223,9 @@ async def collecter_contexte(hass: HomeAssistant, probleme: dict[str, Any]) -> d
             entrees.append({"titre": entree.title, "etat": str(entree.state.value)})
 
     # Fichiers concernés : d'abord ceux cités par l'erreur, puis ceux trouvés par recherche
-    fichiers: list[dict[str, Any]] = []
-    texte = f"{probleme.get('message', '')}\n{probleme.get('exception') or ''}"
-    for m in RE_CHEMIN.finditer(texte):
-        chemin = m.group(1)
-        if chemin.startswith("/homeassistant/"):
-            chemin = str(racine / chemin.removeprefix("/homeassistant/"))
-        ligne = int(m.group(2)) if m.group(2) else None
-        if not any(f["chemin"] == chemin for f in fichiers):
-            fichiers.append({"chemin": chemin, "ligne": ligne, "origine": "cité par l'erreur"})
+    fichiers: list[dict[str, Any]] = [
+        {"chemin": c["chemin"], "ligne": c["ligne"], "origine": "cité par l'erreur"} for c in cites
+    ]
     for x in extraits:
         chemin = str(racine / x["fichier"])
         if not any(f["chemin"] == chemin for f in fichiers):

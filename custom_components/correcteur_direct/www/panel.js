@@ -65,7 +65,9 @@ class CorrecteurDirectPanel extends HTMLElement {
     this._hass = h;
     if (!this._init) {
       this._init = true;
+      this._dernier = "";
       this._squelette();
+      this.shadowRoot.getElementById("menu").hidden = !this._narrow;
       this._charger();
       this._minuteur = setInterval(() => this._charger(), 3000);
       this._horloge = setInterval(() => this._majTemps(), 1000);
@@ -80,10 +82,12 @@ class CorrecteurDirectPanel extends HTMLElement {
     try {
       const d = await this._hass.callWS({ type: "correcteur_direct/liste" });
       this._donnees = d;
-      const cle = JSON.stringify(d) + this._onglet + this._choisi;
+      this._rendreBandeau();
+      const cle = JSON.stringify({ ...d, ia: null }) + this._onglet + this._choisi;
       if (cle !== this._dernier) { this._dernier = cle; this._rendre(); }
       else this._majTemps();
     } catch (e) {
+      this._dernier = ""; // tout réafficher dès que l'intégration répond de nouveau
       this.shadowRoot.getElementById("liste").innerHTML = `<div class="vide">Intégration non chargée : ${esc(e.message || e)}</div>`;
     }
   }
@@ -107,7 +111,7 @@ class CorrecteurDirectPanel extends HTMLElement {
         const n = b.en_verification ?? 0;
         this._toast(n ? `${n} erreur(s) en vérification : celles qui ne reviennent pas passeront dans « Corrigés »` : "Rien à vérifier");
       } else if (service === "verifier") {
-        this._toast("Vérification lancée : si l'erreur ne revient pas, la carte passera dans « Corrigés »");
+        this._toast("Vérification lancée : si l'erreur a disparu, la carte passera dans « Corrigés »");
       } else if (service === "analyser_maintenant") {
         const n = b.nouveaux_problemes ?? 0;
         this._toast(n ? `${n} nouvelle(s) erreur(s) trouvée(s)` : "Aucune nouvelle erreur dans le journal");
@@ -132,7 +136,7 @@ class CorrecteurDirectPanel extends HTMLElement {
         :host { display:block; height:100vh; overflow:hidden; background:#0f172a; color:#f1f5f9;
           font:16px/1.4 system-ui, -apple-system, "Segoe UI", Roboto, sans-serif; }
         * { box-sizing:border-box; }
-        .app { height:100vh; display:grid; grid-template-rows:auto auto 1fr; }
+        .app { height:100vh; display:grid; grid-template-columns:minmax(0, 1fr); grid-template-rows:auto auto 1fr; }
         button { font:inherit; font-weight:600; min-height:48px; min-width:48px; padding:0 14px; border-radius:12px;
           border:2px solid #24344d; background:#1e293b; color:#f1f5f9; cursor:pointer; white-space:nowrap; }
         button:hover, button:focus-visible { border-color:#38bdf8; outline:none; }
@@ -153,6 +157,7 @@ class CorrecteurDirectPanel extends HTMLElement {
 
         /* Onglets */
         nav { display:flex; gap:8px; padding:8px 12px; border-bottom:2px solid #24344d; overflow-x:auto; }
+        nav button { flex-shrink:0; }
         nav button[aria-selected="true"] { background:#38bdf8; color:#0f172a; border-color:#38bdf8; }
 
         /* Corps : liste | détail */
@@ -198,7 +203,7 @@ class CorrecteurDirectPanel extends HTMLElement {
 
         /* Écran étroit : la liste occupe tout, le détail s'ouvre par-dessus */
         @media (max-width: 760px) {
-          main { grid-template-columns:1fr; }
+          main { grid-template-columns:minmax(0, 1fr); }
           #liste { border-right:none; }
           #detail { display:none; }
           :host([ouvert]) #liste { display:none; }
@@ -274,6 +279,22 @@ class CorrecteurDirectPanel extends HTMLElement {
     oui ? this.setAttribute("ouvert", "") : this.removeAttribute("ouvert");
   }
 
+  _rendreBandeau() {
+    const d = this._donnees;
+    const ia = d.ia || {};
+    const minutes = (sec) => sec >= 60 ? `${Math.floor(sec / 60)} min ${sec % 60} s` : `${sec} s`;
+    let bandeau = "";
+    if (d.cle_invalide) {
+      bandeau = `<div class="bandeau">⚠️ Clé Mistral refusée : Paramètres → Appareils et services → Correcteur en direct → Configurer.</div>`;
+    } else if (ia.derniere_erreur && (ia.pause_restante > 0 || ia.en_file > 0)) {
+      bandeau = `<div class="bandeau">⏸️ <b>Analyses IA ralenties</b> — ${ia.en_file} en attente` +
+        (ia.pause_restante > 0 ? ` · reprise dans ${minutes(ia.pause_restante)}` : "") +
+        ` · un appel toutes les ${ia.intervalle} s<br>${esc(ia.derniere_erreur.message)}</div>`;
+    }
+    const e = this.shadowRoot.getElementById("bandeau");
+    if (e.dataset.html !== bandeau) { e.dataset.html = bandeau; e.innerHTML = bandeau; }
+  }
+
   _rendre() {
     const d = this._donnees;
     if (!d) return;
@@ -288,17 +309,7 @@ class CorrecteurDirectPanel extends HTMLElement {
       [`${s.appels_derniere_heure || 0}/${d.options.appels_max_heure}`, "IA / h"],
     ].map(([v, l]) => `<div class="chiffre"><b>${esc(v)}</b>${esc(l)}</div>`).join("");
 
-    const ia = d.ia || {};
-    const minutes = (sec) => sec >= 60 ? `${Math.floor(sec / 60)} min ${sec % 60} s` : `${sec} s`;
-    let bandeau = "";
-    if (d.cle_invalide) {
-      bandeau = `<div class="bandeau">⚠️ Clé Mistral refusée : Paramètres → Appareils et services → Correcteur en direct → Configurer.</div>`;
-    } else if (ia.derniere_erreur && (ia.pause_restante > 0 || ia.en_file > 0)) {
-      bandeau = `<div class="bandeau">⏸️ <b>Analyses IA ralenties</b> — ${ia.en_file} en attente` +
-        (ia.pause_restante > 0 ? ` · reprise dans ${minutes(ia.pause_restante)}` : "") +
-        ` · un appel toutes les ${ia.intervalle} s<br>${esc(ia.derniere_erreur.message)}</div>`;
-    }
-    r.getElementById("bandeau").innerHTML = bandeau;
+    this._rendreBandeau();
 
     r.getElementById("onglets").innerHTML = ONGLETS.map(([cle, nom, sts]) =>
       `<button data-onglet="${cle}" aria-selected="${cle === this._onglet}">${nom} (${compte(sts)})</button>`).join("");
@@ -310,12 +321,14 @@ class CorrecteurDirectPanel extends HTMLElement {
     const liste = pbs.filter((p) => sts.includes(p.statut));
     if (!liste.find((p) => p.id === this._choisi)) this._choisi = liste[0]?.id || null;
 
-    r.getElementById("liste").innerHTML = liste.length ? liste.map((p) => {
+    const zoneListe = r.getElementById("liste"), zoneDetail = r.getElementById("detail");
+    const hautListe = zoneListe.scrollTop;
+    zoneListe.innerHTML = liste.length ? liste.map((p) => {
       const a = p.analyse || {};
       const [stNom, stCoul] = STATUTS[p.statut] || [p.statut, "#cbd5e1"];
       const grCoul = (GRAVITE[a.gravite] || ["", "#475569"])[1];
       const f = (p.fichiers || [])[0];
-      const ou = f ? `📄 ${court(f.chemin)}${f.ligne ? ` : ${f.ligne}` : ""}` : esc(p.nom);
+      const ou = f ? `📄 ${court(f.chemin)}${f.ligne ? ` : ${f.ligne}` : ""}` : p.nom;
       return `<button class="ligne" data-choix="${p.id}" aria-current="${p.id === this._choisi}">
         <span class="barre" style="background:${grCoul}"></span>
         <span class="resume"><div class="titre">${esc(a.resume || p.message.split("\n")[0])}</div>
@@ -326,7 +339,16 @@ class CorrecteurDirectPanel extends HTMLElement {
     }).join("") : `<div class="vide">${this._onglet === "traiter" ? "✅ Aucune erreur à traiter.<br>Le journal est surveillé en direct." : "Rien ici."}</div>`;
 
     const p = liste.find((x) => x.id === this._choisi);
-    r.getElementById("detail").innerHTML = p ? this._detail(p) : `<div class="vide">Choisissez une erreur dans la liste.</div>`;
+    zoneListe.scrollTop = this._ongletAffiche === this._onglet ? hautListe : 0;
+    this._ongletAffiche = this._onglet;
+    // Même erreur qu'avant : garder la position de lecture et le message d'origine déplié
+    const meme = p && this._affiche === p.id;
+    const hautDetail = meme ? zoneDetail.scrollTop : 0;
+    const deplie = meme && zoneDetail.querySelector("details")?.open;
+    this._affiche = p?.id;
+    zoneDetail.innerHTML = p ? this._detail(p) : `<div class="vide">Choisissez une erreur dans la liste.</div>`;
+    if (deplie) zoneDetail.querySelector("details").open = true;
+    zoneDetail.scrollTop = hautDetail;
   }
 
   _detail(p) {
@@ -364,8 +386,8 @@ class CorrecteurDirectPanel extends HTMLElement {
     }
     if (["proposé", "échec", "récidive", "sans_correctif", "erreur_ia", "quota", "en_file"].includes(p.statut))
       actions.push(btn("verifier", "✔️ J'ai corrigé", "bleu"));
-    if (p.statut === "corrigé" && p.retour_arriere && p.retour_arriere.type === "fichier") actions.push(btn("annuler", "↩️ Annuler", "rouge"));
-    if (!["analyse", "application", "vérification", "en_file", "ignoré"].includes(p.statut) && p.type !== "yaml") actions.push(btn("reanalyser", "🔁 Réanalyser"));
+    if (["corrigé", "échec"].includes(p.statut) && p.retour_arriere && p.retour_arriere.type === "fichier") actions.push(btn("annuler", "↩️ Annuler", "rouge"));
+    if (!["analyse", "application", "vérification", "en_file", "ignoré"].includes(p.statut)) actions.push(btn("reanalyser", "🔁 Réanalyser"));
     if (p.statut === "ignoré") actions.push(btn("reactiver", "👁️ Réactiver"));
     else if (!["application", "vérification"].includes(p.statut)) actions.push(btn("ignorer", "🙈 Ignorer"));
 
@@ -380,7 +402,7 @@ class CorrecteurDirectPanel extends HTMLElement {
       <div class="meta">${esc(p.nom)} · ${p.occurrences} fois · vue <span data-iso="${esc(p.dernier)}">${ilYa(p.dernier)}</span></div>
       ${fichiers ? `<div class="fichier">${fichiers}</div>` : ""}
       ${p.verif_fin ? `<div class="verif">⏱️ Vérification en cours — encore <b data-fin="${esc(p.verif_fin)}">${reste(p.verif_fin)}</b>. Si l'erreur revient, la carte repassera dans « À traiter ».</div>` : ""}
-      ${p.corrige_main && p.statut === "corrigé" ? `<div class="verif ok">✔️ Corrigé par vous : l'erreur n'est pas revenue pendant la vérification.</div>` : ""}
+      ${p.corrige_main && p.statut === "corrigé" ? `<div class="verif ok">✔️ Corrigé par vous : ${p.type === "yaml" ? "le fichier se lit de nouveau sans erreur" : "l'erreur n'est pas revenue pendant la vérification"}.</div>` : ""}
       ${p.erreur ? `<div class="alerte">⚠️ ${esc(p.erreur)}</div>` : ""}
       ${a.cause ? `<h3>Cause</h3><div class="multi">${esc(a.cause)}</div>` : ""}
       ${correctif}

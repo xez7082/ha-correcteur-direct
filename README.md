@@ -43,6 +43,7 @@ Après avoir corrigé un fichier vous-même (et rechargé ou redémarré Home As
 - **✔️ J'ai corrigé** sur une carte : l'erreur est surveillée pendant 5 minutes (réglable).
   Si elle ne revient pas, la carte passe dans **Corrigés** ; si elle revient, elle repasse
   immédiatement dans **À traiter** avec « La correction n'a pas suffi ». Aucun appel à l'IA.
+  Pour une erreur de syntaxe YAML, le fichier est relu tout de suite.
 - **✔️ Tout vérifier** (barre du haut) : la même chose pour toutes les erreurs non résolues d'un coup.
 - Un compte à rebours ⏱️ s'affiche pendant la vérification ; elle reprend après un redémarrage.
 - Si une erreur « corrigée » revient plus tard, sa carte réapparaît automatiquement.
@@ -70,6 +71,27 @@ Un appui vérifie **tous** les fichiers YAML de `/config` et répare les erreurs
 - Quand une erreur YAML apparaît dans le journal, la vérification se lance aussi toute seule.
 
 ![Réparation YAML](images/panneau-yaml.png)
+
+## Nouveautés de la version 1.5.0
+
+**Sécurité et données**
+- Les mots de passe à préfixe (`mqtt_password`, `wifi_password`…) ou contenant des espaces, et les
+  codes d'alarme (`code:`), sont maintenant masqués avant l'envoi à Mistral.
+- Annuler une correction n'efface plus les changements que vous avez faits dans le fichier depuis.
+- Une modification qui rend une intégration invalide est maintenant annulée, même quand
+  Home Assistant ne la signale que comme un avertissement.
+- Les fins de ligne Windows des fichiers sont conservées.
+
+**Corrections**
+- Fichier et ligne retrouvés pour les messages du type `Invalid config … at packages/energie.yaml, line 12`.
+- « J'ai corrigé » sur une erreur YAML relit le fichier au lieu d'attendre 5 minutes.
+- Les cartes YAML se ferment quand le fichier est réparé, et une carte ignorée le reste.
+- « Ignorer » pendant une analyse ou une vérification est respecté.
+- Un fichier mal encodé ou une date impossible ne bloque plus « Corriger YAML ».
+- Quand Mistral est en panne, une même erreur n'est réessayée que toutes les 15 minutes.
+- Rafales d'erreurs : capteurs mis à jour une fois par seconde au plus.
+- Panneau : plus de « Chargement… » bloqué au retour sur la page, position de lecture conservée,
+  affichage corrigé sur téléphone.
 
 ## Installation
 
@@ -141,6 +163,7 @@ prennent son `id` (affiché dans le panneau).
 - Les modifications de fichier : YAML uniquement, dans `/config`, hors `secrets.yaml`, `.storage`,
   `custom_components`, `www`… Le texte remplacé doit exister **une seule fois** dans le fichier.
 - Une modification qui toucherait une valeur masquée est refusée.
+- Un fichier modifié après la correction n'est jamais restauré automatiquement (la sauvegarde reste disponible).
 - Sauvegardes dans `/config/correcteur_direct_sauvegardes/` (50 dernières conservées).
 - Jamais de suppression d'entité, d'intégration ou de fichier ; jamais de redémarrage automatique.
 

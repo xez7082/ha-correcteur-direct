@@ -4,6 +4,7 @@ from __future__ import annotations
 import os
 from pathlib import Path
 import re
+import time
 from typing import Any
 
 import yaml
@@ -13,11 +14,18 @@ from .const import DOSSIERS_EXCLUS
 DOSSIERS_IGNORES = {"blueprints", "archive", "archives", "old", "backup"}
 MOTS_COPIES = ("sauvegarde", "backup", ".bak", "_old", ".old", "copie", "copy")
 TAILLE_MAX = 2_000_000
+DUREE_MAX = 20  # secondes maximum passées à réparer un fichier
 PASSES_MAX = 6  # nombre maximal d'erreurs successives réparées dans un fichier
 
 MOTS_ERREUR_YAML = (
-    "while scanning",
-    "while parsing",
+    # suites propres à YAML : « while parsing JSON… » n'en est pas une
+    "while scanning a",
+    "while scanning for",
+    "while scanning the",
+    "while parsing a block",
+    "while parsing a flow",
+    "while parsing a node",
+    "while parsing a quoted",
     "mapping values are not allowed",
     "could not find expected",
     "found character that cannot start",
@@ -32,7 +40,19 @@ class _Chargeur(yaml.SafeLoader):
     """Lit le YAML de Home Assistant en acceptant ses balises (!secret, !include…)."""
 
 
-_Chargeur.add_multi_constructor("!", lambda chargeur, suffixe, noeud: None)
+class _ChargeurRapide(getattr(yaml, "CSafeLoader", yaml.SafeLoader)):
+    """Même lecture, beaucoup plus rapide, mais avec des messages moins précis."""
+
+
+for _classe in (_Chargeur, _ChargeurRapide):
+    _classe.add_multi_constructor("!", lambda chargeur, suffixe, noeud: None)
+
+
+def lire(chemin: Path) -> tuple[str, bool]:
+    """Texte du fichier (fins de ligne « \\n ») et vrai s'il utilise les fins de ligne Windows."""
+    texte = chemin.read_bytes().decode("utf-8")
+    windows = "\r\n" in texte and texte.count("\r\n") == texte.count("\n")
+    return texte.replace("\r\n", "\n"), windows
 
 
 def est_erreur_yaml(message: str) -> bool:
@@ -42,6 +62,12 @@ def est_erreur_yaml(message: str) -> bool:
 
 def erreur(texte: str) -> dict[str, Any] | None:
     """Retourne la première erreur de syntaxe (ligne/colonne 1-based) ou None."""
+    try:
+        for _ in yaml.load_all(texte, Loader=_ChargeurRapide):  # noqa: S506 - chargeur sûr
+            pass
+        return None
+    except Exception:  # noqa: BLE001 - relu ci-dessous pour obtenir la position exacte
+        pass
     try:
         for _ in yaml.load_all(texte, Loader=_Chargeur):  # noqa: S506 - chargeur sûr
             pass
@@ -56,6 +82,8 @@ def erreur(texte: str) -> dict[str, Any] | None:
         }
     except yaml.YAMLError as err:
         return {"ligne": 1, "colonne": 1, "message": str(err).splitlines()[0]}
+    except (ValueError, OverflowError, RecursionError) as err:  # ex. date impossible 2026-13-45
+        return {"ligne": 1, "colonne": 1, "message": f"valeur impossible à lire : {err}"}
     return None
 
 
@@ -84,10 +112,17 @@ def scanner(racine: Path) -> list[dict[str, Any]]:
         try:
             if chemin.stat().st_size > TAILLE_MAX:
                 continue
-            texte = chemin.read_text(encoding="utf-8", errors="replace")
+            err = erreur(lire(chemin)[0])
         except OSError:
             continue
-        err = erreur(texte)
+        except UnicodeDecodeError as exc:
+            debut = exc.object[: exc.start]
+            err = {
+                "ligne": debut.count(b"\n") + 1,
+                "colonne": len(debut) - (debut.rfind(b"\n") + 1) + 1,
+                "message": "fichier non enregistré en UTF-8 : réenregistrez-le avec cet encodage",
+                "encodage": True,
+            }
         if err:
             resultats.append({"chemin": str(chemin), "relatif": str(chemin.relative_to(racine)), **err})
     return resultats
@@ -191,8 +226,8 @@ NOMS = {
 
 def reparer(texte: str) -> tuple[str, list[str]] | None:
     """Répare localement. Retourne (nouveau texte, actions) seulement si le résultat est valide."""
-    fin_ligne = "\r\n" if "\r\n" in texte else "\n"
-    lignes = texte.replace("\r\n", "\n").split("\n")
+    lignes = texte.split("\n")
+    limite = time.monotonic() + DUREE_MAX
     actions: list[str] = []
     err = erreur("\n".join(lignes))
     if not err:
@@ -202,6 +237,8 @@ def reparer(texte: str) -> tuple[str, list[str]] | None:
         trouve = False
         for essai in ESSAIS:
             for nouv in essai(lignes, l):
+                if time.monotonic() > limite:
+                    return None
                 nouvelle_err = erreur("\n".join(nouv))
                 if nouvelle_err is None or nouvelle_err["ligne"] > err["ligne"]:
                     lignes = nouv
@@ -214,7 +251,7 @@ def reparer(texte: str) -> tuple[str, list[str]] | None:
         if not trouve:
             return None
         if err is None:
-            return fin_ligne.join(lignes), actions
+            return "\n".join(lignes), actions
     return None
 
 
@@ -246,8 +283,8 @@ def extrait_modifie(avant: str, apres: str) -> tuple[str, str]:
 def preparer_correctif(chemin: Path, racine: Path) -> dict[str, Any] | None:
     """Lit le fichier, tente la réparation locale, renvoie un correctif prêt à appliquer."""
     try:
-        texte = chemin.read_text(encoding="utf-8")
-    except OSError:
+        texte = lire(chemin)[0]
+    except (OSError, UnicodeDecodeError):
         return None
     res = reparer(texte)
     if not res:
@@ -273,8 +310,8 @@ def preparer_correctif(chemin: Path, racine: Path) -> dict[str, Any] | None:
 def simuler(chemin: Path, rech: str, remp: str) -> bool:
     """Vrai si appliquer ce remplacement donne un YAML valide."""
     try:
-        texte = chemin.read_text(encoding="utf-8")
-    except OSError:
+        texte = lire(chemin)[0]
+    except (OSError, UnicodeDecodeError):
         return False
     if texte.count(rech) != 1:
         return False

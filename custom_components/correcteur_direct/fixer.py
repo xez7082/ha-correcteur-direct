@@ -1,6 +1,9 @@
 """Application sécurisée des correctifs, avec sauvegarde et retour arrière."""
 from __future__ import annotations
 
+import asyncio
+from collections import Counter
+import hashlib
 import logging
 import re
 import shutil
@@ -12,6 +15,7 @@ from homeassistant.core import HomeAssistant
 from homeassistant.helpers.check_config import async_check_ha_config_file
 
 from .const import (
+    DOMAIN,
     DOSSIER_SAUVEGARDES,
     DOSSIERS_EXCLUS,
     FICHIERS_EXCLUS,
@@ -36,6 +40,7 @@ class Correcteur:
         self.hass = hass
         self.racine = Path(hass.config.config_dir).resolve()
         self.sauvegardes = self.racine / DOSSIER_SAUVEGARDES
+        self.verrou = asyncio.Lock()  # une seule modification de fichier à la fois
         self.en_controle = 0  # > 0 pendant nos propres vérifications de configuration
 
     # ---------- validation ----------
@@ -63,7 +68,9 @@ class Correcteur:
         if type_ not in TYPES_CORRECTIF or type_ == "aucun":
             return "Aucun correctif applicable"
         if type_ == "recharger_integration":
-            if not self.hass.config_entries.async_entries(correctif.get("domaine", "")):
+            if correctif.get("domaine") == DOMAIN:
+                return "Le Correcteur ne se recharge pas lui-même"
+            if not self.hass.config_entries.async_entries(correctif.get("domaine") or "?"):
                 return f"Intégration « {correctif.get('domaine')} » introuvable"
         elif type_ == "appel_service":
             nom = f"{correctif.get('domaine')}.{correctif.get('service')}"
@@ -84,20 +91,25 @@ class Correcteur:
                 chemin = self.chemin_autorise(correctif.get("fichier", ""), local)
             except CorrectionErreur as err:
                 return str(err)
-            try:
-                texte = await self.hass.async_add_executor_job(
-                    chemin.read_text, "utf-8"
-                )
-            except OSError:
-                return "Fichier illisible ou introuvable"
-            nb = texte.count(rech)
-            if nb == 0:
-                return "Le texte à remplacer n'existe pas dans le fichier"
-            if nb > 1:
-                return "Le texte à remplacer apparaît plusieurs fois (ambigu)"
-            # Le fichier doit rester (ou redevenir) un YAML valide
-            if yaml_doctor.erreur(texte.replace(rech, remp, 1)) is not None:
-                return "Après cette modification, le fichier YAML serait invalide"
+            return await self.hass.async_add_executor_job(self._controler, chemin, rech, remp)
+        return None
+
+    @staticmethod
+    def _controler(chemin: Path, rech: str, remp: str) -> str | None:
+        try:
+            texte = yaml_doctor.lire(chemin)[0]
+        except OSError:
+            return "Fichier illisible ou introuvable"
+        except UnicodeDecodeError:
+            return "Le fichier n'est pas enregistré en UTF-8"
+        nb = texte.count(rech)
+        if nb == 0:
+            return "Le texte à remplacer n'existe pas dans le fichier"
+        if nb > 1:
+            return "Le texte à remplacer apparaît plusieurs fois (ambigu)"
+        # Le fichier doit rester (ou redevenir) un YAML valide
+        if yaml_doctor.erreur(texte.replace(rech, remp, 1)) is not None:
+            return "Après cette modification, le fichier YAML serait invalide"
         return None
 
     # ---------- application ----------
@@ -128,37 +140,44 @@ class Correcteur:
             await self.hass.services.async_call("homeassistant", "restart", {})
             return {"type": "redemarrage"}
 
-        return await self._modifier_fichier(correctif)
+        async with self.verrou:
+            return await self._modifier_fichier(correctif)
 
     async def _modifier_fichier(self, correctif: dict[str, Any]) -> dict[str, Any]:
         chemin = self.chemin_autorise(correctif["fichier"], correctif.get("local") is True)
         avant = await self._erreurs_config()
 
-        def _ecrire() -> str:
-            texte = chemin.read_text(encoding="utf-8")
+        def _ecrire() -> tuple[str, str]:
+            texte, windows = yaml_doctor.lire(chemin)
             if texte.count(correctif["rechercher"]) != 1:
                 raise CorrectionErreur("Le fichier a changé entre-temps")
             self.sauvegardes.mkdir(exist_ok=True)
-            horodatage = datetime.now().strftime("%Y%m%d-%H%M%S")
+            horodatage = datetime.now().strftime("%Y%m%d-%H%M%S-%f")
             nom_sauv = f"{horodatage}__{str(chemin.relative_to(self.racine)).replace('/', '__')}"
             sauvegarde = self.sauvegardes / nom_sauv
             shutil.copy2(chemin, sauvegarde)
-            chemin.write_text(
-                texte.replace(correctif["rechercher"], correctif["remplacer"], 1),
-                encoding="utf-8",
-            )
+            nouveau = texte.replace(correctif["rechercher"], correctif["remplacer"], 1)
+            if windows:
+                nouveau = nouveau.replace("\n", "\r\n")
+            contenu = nouveau.encode("utf-8")
+            chemin.write_bytes(contenu)
             # Rotation des sauvegardes
-            anciennes = sorted(self.sauvegardes.iterdir(), key=lambda p: p.name)
+            anciennes = sorted(
+                (p for p in self.sauvegardes.iterdir() if p.is_file()), key=lambda p: p.name
+            )
             for vieux in anciennes[:-SAUVEGARDES_MAX]:
                 vieux.unlink(missing_ok=True)
-            return str(sauvegarde)
+            return str(sauvegarde), hashlib.sha256(contenu).hexdigest()
 
-        sauvegarde = await self.hass.async_add_executor_job(_ecrire)
-        info = {"type": "fichier", "fichier": str(chemin), "sauvegarde": sauvegarde}
+        sauvegarde, empreinte = await self.hass.async_add_executor_job(_ecrire)
+        info = {
+            "type": "fichier", "fichier": str(chemin), "sauvegarde": sauvegarde,
+            "empreinte": empreinte,
+        }
 
         apres = await self._erreurs_config()
         nouvelles = await self.hass.async_add_executor_job(
-            self._vraies_nouvelles, apres - avant, chemin
+            self._vraies_nouvelles, self._ajoutees(avant, apres), chemin
         )
         if nouvelles:
             await self._restaurer(info)
@@ -171,7 +190,30 @@ class Correcteur:
         return info
 
     @staticmethod
-    def _vraies_nouvelles(nouvelles: set[str], modifie: Path) -> set[str]:
+    def _ajoutees(avant: list[str], apres: list[str]) -> list[str]:
+        """Erreurs apparues entre deux contrôles.
+
+        Les numéros de ligne sont ignorés : ajouter une ligne décale les erreurs déjà présentes.
+        """
+        if any(m.startswith("Error loading") for m in avant):
+            # Le YAML était illisible : rien n'avait pu être contrôlé avant. Ce qui apparaît
+            # maintenant existait déjà, sauf si la lecture échoue encore.
+            apres = [m for m in apres if m.startswith("Error loading")]
+
+        def cle(message: str) -> str:
+            return re.sub(r"\b(line|column) \d+", r"\1", message)
+
+        reste = Counter(cle(m) for m in avant)
+        ajoutees = []
+        for message in apres:
+            if reste[cle(message)] > 0:
+                reste[cle(message)] -= 1
+            else:
+                ajoutees.append(message)
+        return ajoutees
+
+    @staticmethod
+    def _vraies_nouvelles(nouvelles: list[str], modifie: Path) -> set[str]:
         """Écarte les erreurs qui viennent d'un AUTRE fichier déjà cassé avant.
 
         Home Assistant s'arrête au premier fichier YAML illisible : réparer l'un
@@ -192,19 +234,27 @@ class Correcteur:
                 gardees.add(message)
         return gardees
 
-    async def _erreurs_config(self) -> set[str]:
+    async def _erreurs_config(self) -> list[str]:
         self.en_controle += 1
         try:
             res = await async_check_ha_config_file(self.hass)
         except Exception as err:  # noqa: BLE001
-            return {f"Vérification impossible : {err}"}
+            return [f"Vérification impossible : {err}"]
         finally:
             self.en_controle -= 1
-        return {str(e.message) for e in res.errors}
+        # Home Assistant classe la plupart des configurations invalides en « avertissements »
+        return [str(e.message) for e in (*res.errors, *res.warnings)]
 
     async def _recharger(self, domaine: str) -> str:
         """Recharge le domaine concerné, sinon tout le YAML rechargeable."""
         domaine = (domaine or "").strip().split(".")[0]
+        try:
+            return await self._appeler_rechargement(domaine)
+        except Exception as err:  # noqa: BLE001 - le fichier est déjà écrit : ne pas perdre l'annulation
+            _LOGGER.debug("Rechargement impossible : %s", err)
+            return "redémarrage conseillé"
+
+    async def _appeler_rechargement(self, domaine: str) -> str:
         if domaine and self.hass.services.has_service(domaine, "reload"):
             await self.hass.services.async_call(domaine, "reload", {}, blocking=True)
             return f"{domaine}.reload"
@@ -225,9 +275,24 @@ class Correcteur:
         """Annule un correctif de fichier. Retourne False si rien à annuler."""
         if not info or info.get("type") != "fichier":
             return False
-        if not Path(info.get("sauvegarde", "")).exists():
-            raise CorrectionErreur("Sauvegarde introuvable")
-        await self._restaurer(info)
+
+        def _raison() -> str | None:
+            if not Path(info.get("sauvegarde", "")).is_file():
+                return "Sauvegarde introuvable"
+            fichier = Path(info["fichier"])
+            if info.get("empreinte") and fichier.is_file() and (
+                hashlib.sha256(fichier.read_bytes()).hexdigest() != info["empreinte"]
+            ):
+                return (
+                    "Le fichier a été modifié depuis la correction : il n'est pas restauré pour ne "
+                    f"pas effacer vos changements. Sauvegarde : {info['sauvegarde']}"
+                )
+            return None
+
+        async with self.verrou:
+            if raison := await self.hass.async_add_executor_job(_raison):
+                raise CorrectionErreur(raison)
+            await self._restaurer(info)
         recharge = info.get("recharge", "")
         try:
             if recharge and recharge != "redémarrage conseillé":

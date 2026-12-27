@@ -91,15 +91,18 @@ def _explication(statut: int, corps: str) -> str:
 
 def _extraire_json(contenu: str) -> dict[str, Any]:
     try:
-        return json.loads(contenu)
+        res = json.loads(contenu)
     except json.JSONDecodeError:
         trouve = re.search(r"\{.*\}", contenu, re.S)
         if not trouve:
             raise MistralErreur("Réponse de Mistral illisible") from None
         try:
-            return json.loads(trouve.group(0))
+            res = json.loads(trouve.group(0))
         except json.JSONDecodeError as err:
             raise MistralErreur("Réponse de Mistral illisible") from err
+    if not isinstance(res, dict):
+        raise MistralErreur("Réponse de Mistral inattendue")
+    return res
 
 
 def normaliser(res: dict[str, Any]) -> dict[str, Any]:
@@ -141,7 +144,7 @@ async def analyser(
     charge = {
         "model": modele,
         "temperature": 0.1,
-        "max_tokens": 1500,
+        "max_tokens": 4000,
         "response_format": {"type": "json_object"},
         "messages": [
             {"role": "system", "content": PROMPT_SYSTEME},
@@ -170,12 +173,20 @@ async def analyser(
                 raise MistralErreur(f"Mistral HTTP {rep.status} : {(await rep.text())[:200]}")
             donnees = await rep.json()
     except (aiohttp.ClientError, TimeoutError) as err:
-        raise MistralErreur(f"Mistral injoignable : {err}") from err
+        raise MistralErreur(f"Mistral injoignable : {err or type(err).__name__}") from err
+    except ValueError as err:
+        raise MistralErreur("Réponse de Mistral illisible") from err
 
     try:
         contenu = donnees["choices"][0]["message"]["content"]
     except (KeyError, IndexError, TypeError) as err:
         raise MistralErreur("Réponse de Mistral inattendue") from err
+    if isinstance(contenu, list):  # les modèles « raisonnement » répondent en plusieurs morceaux
+        contenu = "".join(
+            str(m.get("text") or "") for m in contenu if isinstance(m, dict) and m.get("type") == "text"
+        )
+    if not isinstance(contenu, str):
+        raise MistralErreur("Réponse de Mistral vide")
     return normaliser(_extraire_json(contenu))
 
 

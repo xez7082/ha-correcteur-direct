@@ -55,6 +55,7 @@ class _Base(SensorEntity):
 
 
 class CapteurProblemes(_Base):
+    _unrecorded_attributes = frozenset({"liste"})
     _attr_native_unit_of_measurement = "problèmes"
     _attr_state_class = SensorStateClass.MEASUREMENT
 
@@ -107,6 +108,8 @@ class CapteurCorrections(_Base):
 
 
 class CapteurDerniere(_Base):
+    _unrecorded_attributes = frozenset({"fichiers", "cause", "correctif", "vue_le"})
+
     def __init__(self, moteur: Moteur) -> None:
         super().__init__(moteur, "derniere", "Dernière erreur", "mdi:message-alert-outline")
 

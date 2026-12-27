@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import asyncio
 from collections import deque
+from collections.abc import Callable
 from datetime import datetime, timezone
 import hashlib
 import logging
@@ -59,12 +60,13 @@ from pathlib import Path
 
 from . import diagnostics_locaux, yaml_doctor
 from .const import FICHIERS_EXCLUS
-from .context import collecter_contexte
+from .context import collecter_contexte, lire_yaml
 from .fixer import CorrectionErreur, Correcteur
 from .masking import masquer
 from .mistral import MistralCleInvalide, MistralErreur, MistralQuota, analyser
 
 _LOGGER = logging.getLogger(__name__)
+PAUSE_APRES_ECHEC = 900  # secondes avant de réessayer une analyse qui a échoué
 PAQUET = __package__ or "custom_components.correcteur_direct"
 
 
@@ -179,6 +181,9 @@ class Moteur:
         self._ecouteur: _Ecouteur | None = None
         self._tache: asyncio.Task | None = None
         self._desabonner: list = []
+        self._minuteurs: dict[str, Callable[[], None]] = {}
+        self._derniere_maj = 0.0
+        self._maj_prevue: asyncio.TimerHandle | None = None
 
     # ---------- options ----------
 
@@ -226,8 +231,9 @@ class Moteur:
 
         @callback
         def _relocaliser(_now: Any) -> None:
-            for iid in list(self.problemes):
-                self.hass.async_create_task(self._localiser(iid))
+            self.entree.async_create_background_task(
+                self.hass, self._localiser_tout(), f"{DOMAIN}_localisation"
+            )
 
         self._desabonner.append(async_call_later(self.hass, 5, _relocaliser))
 
@@ -255,6 +261,11 @@ class Moteur:
             except Exception:  # noqa: BLE001
                 pass
         self._desabonner.clear()
+        for cle in list(self._minuteurs):
+            self._deprogrammer(cle)
+        if self._maj_prevue:
+            self._maj_prevue.cancel()
+            self._maj_prevue = None
         if self._tache:
             self._tache.cancel()
         await self.store.async_save(self._exporter_store())
@@ -267,7 +278,45 @@ class Moteur:
         }
 
     @callback
+    def _programmer(self, cle: str, delai: float, action: Callable[[], None]) -> None:
+        """Lance un minuteur ; un minuteur de même clé est remplacé."""
+        self._deprogrammer(cle)
+
+        @callback
+        def _cb(_now: Any) -> None:
+            self._minuteurs.pop(cle, None)
+            action()
+
+        self._minuteurs[cle] = async_call_later(self.hass, delai, _cb)
+
+    @callback
+    def _deprogrammer(self, cle: str) -> None:
+        if arreter := self._minuteurs.pop(cle, None):
+            arreter()
+
+    @callback
+    def _arreter_verif(self, pb: dict[str, Any]) -> None:
+        """Interrompt une vérification en cours (ignorer, annuler…)."""
+        self._deprogrammer(f"verif_{pb['id']}")
+        self.en_verif.pop(pb["sig"], None)
+        for cle in ("recidive_verif", "verif_manuelle", "verif_debut", "verif_fin"):
+            pb.pop(cle, None)
+
+    @callback
     def _maj(self) -> None:
+        """Prévient capteurs et stockage, une fois par seconde au plus (rafales d'erreurs)."""
+        if self._maj_prevue:
+            return
+        attente = self._derniere_maj + 1 - time.monotonic()
+        if attente <= 0:
+            self._diffuser()
+        else:
+            self._maj_prevue = self.hass.loop.call_later(attente, self._diffuser)
+
+    @callback
+    def _diffuser(self) -> None:
+        self._maj_prevue = None
+        self._derniere_maj = time.monotonic()
         async_dispatcher_send(self.hass, SIGNAL_MAJ)
         self.store.async_delay_save(self._exporter_store, 5)
 
@@ -345,13 +394,21 @@ class Moteur:
         self._maj()
         self.hass.async_create_task(self._localiser(pb["id"]))
 
-    async def _localiser(self, iid: str) -> None:
+    async def _localiser_tout(self) -> None:
+        """Au démarrage : une carte après l'autre, en ne lisant les fichiers qu'une fois."""
+        contenus = await self.hass.async_add_executor_job(
+            lire_yaml, Path(self.hass.config.config_dir)
+        )
+        for iid in list(self.problemes):
+            await self._localiser(iid, contenus)
+
+    async def _localiser(self, iid: str, contenus: dict[Path, str] | None = None) -> None:
         """Retrouve les fichiers concernés tout de suite, sans attendre l'IA."""
         pb = self.problemes.get(iid)
         if not pb or pb.get("fichiers") or (pb.get("analyse") or {}).get("local"):
             return
         try:
-            ctx = await collecter_contexte(self.hass, pb)
+            ctx = await collecter_contexte(self.hass, pb, contenus)
         except Exception:  # noqa: BLE001
             return
         if not pb.get("fichiers"):
@@ -359,6 +416,8 @@ class Moteur:
             self._maj()
 
     def _reanalysable(self, pb: dict[str, Any]) -> bool:
+        if _age_s(pb.get("essai_le")) < PAUSE_APRES_ECHEC:
+            return False
         return _age_s(pb.get("analyse_le")) > float(self.opts[CONF_COOLDOWN]) * 3600
 
     @callback
@@ -370,11 +429,14 @@ class Moteur:
     def _purger(self) -> None:
         if len(self.problemes) <= PROBLEMES_MAX:
             return
-        fermes = sorted(
-            (p for p in self.problemes.values() if p["statut"] not in STATUTS_OUVERTS),
-            key=lambda p: p["dernier"],
+        # Les plus anciens d'abord, en commençant par les problèmes fermés. Les ignorés restent
+        # (sinon impossible de les réactiver), comme ceux en cours de traitement.
+        gardes = (ST_IGNORE, ST_ANALYSE, ST_APPLICATION, ST_VERIF, ST_FILE)
+        effacables = sorted(
+            (p for p in self.problemes.values() if p["statut"] not in gardes),
+            key=lambda p: (p["statut"] in STATUTS_OUVERTS, p["dernier"]),
         )
-        for p in fermes[: len(self.problemes) - PROBLEMES_MAX]:
+        for p in effacables[: len(self.problemes) - PROBLEMES_MAX]:
             self.problemes.pop(p["id"], None)
             if self.par_sig.get(p["sig"]) == p["id"]:
                 self.par_sig.pop(p["sig"], None)
@@ -422,13 +484,13 @@ class Moteur:
     @callback
     def _reprendre_plus_tard(self, iid: str, delai: int) -> None:
         @callback
-        def _cb(_now: Any) -> None:
+        def _reprendre() -> None:
             pb = self.problemes.get(iid)
             if pb and pb["statut"] == ST_QUOTA:
                 self._mettre_en_file(pb)
                 self._maj()
 
-        self._desabonner.append(async_call_later(self.hass, delai, _cb))
+        self._programmer(f"quota_{iid}", delai, _reprendre)
 
     async def _boucle(self) -> None:
         while True:
@@ -439,13 +501,16 @@ class Moteur:
             attente = self.pause_jusqua - time.monotonic()
             if attente > 0:
                 await asyncio.sleep(attente)
+                if pb["statut"] != ST_FILE:
+                    continue  # ignoré ou vérifié pendant la pause
             try:
                 await self._traiter(pb)
             except asyncio.CancelledError:
                 raise
             except Exception as err:  # noqa: BLE001
-                pb["statut"] = ST_ERREUR_IA
-                pb["erreur"] = f"Erreur interne : {err}"[:300]
+                _LOGGER.debug("Analyse interrompue", exc_info=True)
+                if pb["statut"] in (ST_FILE, ST_ANALYSE):
+                    self._echec_ia(pb, f"Erreur interne : {err}"[:300])
             self._maj()
             await asyncio.sleep(self.intervalle)
 
@@ -493,8 +558,17 @@ class Moteur:
             ]
         return masquer("\n".join(parties))
 
+    @staticmethod
+    def _echec_ia(pb: dict[str, Any], raison: str) -> None:
+        pb["statut"] = ST_ERREUR_IA
+        pb["erreur"] = raison
+        pb["essai_le"] = _maintenant()  # pas de nouvel essai à chaque répétition de l'erreur
+
     async def _traiter(self, pb: dict[str, Any]) -> None:
         opts = self.opts
+        if pb.get("type") == "yaml":  # « Réactiver » / « Réanalyser » : on relit les fichiers
+            await self.corriger_yaml(appliquer=False)
+            return
         diag = await self.hass.async_add_executor_job(
             diagnostics_locaux.diagnostiquer, self.correcteur.racine, pb
         )
@@ -506,12 +580,16 @@ class Moteur:
             pb.pop("erreur", None)
             return
 
-        if pb.get("type") != "yaml" and yaml_doctor.est_erreur_yaml(
+        if yaml_doctor.est_erreur_yaml(
             f"{pb['message']}\n{pb.get('exception') or ''}"
         ):
             bilan = await self.corriger_yaml(appliquer=bool(opts[CONF_AUTO_FILES]))
             pb["statut"] = ST_SANS
+            pb["essai_le"] = _maintenant()
             pb["erreur"] = (
+                "Erreur de syntaxe YAML, mais tous les fichiers vérifiés sont maintenant lisibles : "
+                "elle a sans doute été corrigée depuis."
+            ) if not bilan["erreurs"] else (
                 f"Erreur de syntaxe YAML : {bilan['erreurs']} fichier(s) en erreur, "
                 f"{bilan['corriges']} réparé(s), {bilan['proposes']} à valider. "
                 "Voir la ou les cartes « Syntaxe YAML »."
@@ -519,8 +597,7 @@ class Moteur:
             return
 
         if not opts.get(CONF_API_KEY) or self.cle_invalide:
-            pb["statut"] = ST_ERREUR_IA
-            pb["erreur"] = "Clé API Mistral absente ou refusée (voir Options de l'intégration)."
+            self._echec_ia(pb, "Clé API Mistral absente ou refusée (voir Options de l'intégration).")
             return
         if not self._quota_ok():
             pb["statut"] = ST_QUOTA
@@ -547,24 +624,29 @@ class Moteur:
             self.appels.pop() if self.appels else None  # refusé : ne compte pas
             self.intervalle = min(120.0, self.intervalle * 2)
             attente = int(max(err.attente or 0, self.intervalle * 2, 10))
+            self.pause_jusqua = time.monotonic() + attente
+            if pb["statut"] != ST_ANALYSE:
+                return
             pb["statut"] = ST_QUOTA
             pb["erreur"] = (
                 f"{err} — nouvel essai dans {attente} s, puis un appel toutes les "
                 f"{int(self.intervalle)} s."
             )
-            self.pause_jusqua = time.monotonic() + attente
             self._reprendre_plus_tard(pb["id"], attente)
             return
         except MistralCleInvalide as err:
             self.cle_invalide = True
-            pb["statut"] = ST_ERREUR_IA
-            pb["erreur"] = str(err)
+            if pb["statut"] == ST_ANALYSE:
+                self._echec_ia(pb, str(err))
             return
         except MistralErreur as err:
             self.derniere_erreur_ia = {"le": _maintenant(), "message": str(err)}
-            pb["statut"] = ST_ERREUR_IA
-            pb["erreur"] = str(err)[:400]
+            if pb["statut"] == ST_ANALYSE:
+                self._echec_ia(pb, str(err)[:400])
             return
+
+        if pb["statut"] != ST_ANALYSE:
+            return  # ignoré ou marqué « J'ai corrigé » pendant l'analyse : ne rien appliquer
 
         if pb.get("analyse"):
             pb["historique"].append(
@@ -590,6 +672,8 @@ class Moteur:
             return
 
         raison = await self.correcteur.valider(correctif)
+        if pb["statut"] != ST_ANALYSE:
+            return
         if raison:
             pb["statut"] = ST_SANS
             pb["erreur"] = f"Correctif proposé refusé : {raison}"
@@ -645,8 +729,14 @@ class Moteur:
         pb["retour_arriere"] = info
         pb["applique_le"] = _maintenant()
         pb["auto"] = auto
+        pb.pop("corrige_main", None)
         pb.pop("erreur", None)
         pb.pop("recidive_verif", None)
+
+        if pb["sig"] in self.ignores:  # ignoré pendant l'application
+            pb["statut"] = ST_IGNORE
+            self._maj()
+            return True
 
         if info.get("type") == "redemarrage":
             pb["statut"] = ST_CORRIGE
@@ -664,18 +754,16 @@ class Moteur:
         self.en_verif[pb["sig"]] = iid
         self._maj()
 
-        @callback
-        def _fin(_now: Any) -> None:
-            self.hass.async_create_task(self._fin_verification(iid))
-
-        self._desabonner.append(
-            async_call_later(self.hass, int(self.opts[CONF_VERIFY_DELAY]), _fin)
+        self._programmer(
+            f"verif_{iid}",
+            int(self.opts[CONF_VERIFY_DELAY]),
+            lambda: self.hass.async_create_task(self._fin_verification(iid)),
         )
         return True
 
     async def _fin_verification(self, iid: str) -> None:
         pb = self.problemes.get(iid)
-        if not pb:
+        if not pb or pb["statut"] != ST_VERIF:
             return
         self.en_verif.pop(pb["sig"], None)
         if pb.get("recidive_verif"):
@@ -683,7 +771,9 @@ class Moteur:
             try:
                 annule = await self.correcteur.annuler(pb.get("retour_arriere"))
             except CorrectionErreur as err:
-                pb["erreur"] = f"Retour arrière impossible : {err}"
+                pb["erreur"] = f"L'erreur est revenue. Retour arrière impossible : {err}"
+            if annule:
+                pb["retour_arriere"] = None
             pb["statut"] = ST_ECHEC
             pb.setdefault(
                 "erreur",
@@ -728,7 +818,8 @@ class Moteur:
             fichiers=[{"chemin": e["chemin"], "ligne": e["ligne"], "origine": "vérification YAML"}],
         )
         pb["occurrences"] = pb.get("occurrences", 0) + 1
-        pb.pop("erreur", None)
+        for cle in ("erreur", "corrige_main", "auto"):
+            pb.pop(cle, None)
         return pb
 
     async def _yaml_par_ia(self, e: dict[str, Any]) -> dict[str, Any] | None:
@@ -736,14 +827,14 @@ class Moteur:
         opts = self.opts
         if not opts.get(CONF_API_KEY) or self.cle_invalide or not self._quota_ok():
             return None
-        if Path(e["chemin"]).name in FICHIERS_EXCLUS:
+        if e.get("encodage") or Path(e["chemin"]).name in FICHIERS_EXCLUS:
             return None  # données personnelles : jamais envoyées
         attente = self.pause_jusqua - time.monotonic()
         if attente > 0:
             await asyncio.sleep(attente)
 
         def _lire() -> str:
-            return Path(e["chemin"]).read_text(encoding="utf-8", errors="replace")
+            return yaml_doctor.lire(Path(e["chemin"]))[0]
 
         lignes = (await self.hass.async_add_executor_job(_lire)).split("\n")
         debut = max(0, e["ligne"] - 16)
@@ -768,6 +859,9 @@ class Moteur:
             self.intervalle = min(120.0, self.intervalle * 2)
             self.pause_jusqua = time.monotonic() + max(err.attente or 0, self.intervalle * 2, 10)
             return None
+        except MistralCleInvalide:
+            self.cle_invalide = True
+            return None
         except MistralErreur:
             return None
         c = res["correctif"]
@@ -781,14 +875,30 @@ class Moteur:
         c["actions"] = [res.get("explication") or "correction proposée par Mistral"]
         return c
 
-    async def corriger_yaml(self, appliquer: bool = True) -> dict[str, Any]:
+    async def corriger_yaml(self, appliquer: bool = True, notifier: bool = True) -> dict[str, Any]:
         """Vérifie tous les YAML et répare les erreurs de syntaxe (une seule à la fois)."""
         async with self.verrou_yaml:
-            return await self._corriger_yaml(appliquer)
+            return await self._corriger_yaml(appliquer, notifier)
 
-    async def _corriger_yaml(self, appliquer: bool) -> dict[str, Any]:
+    @callback
+    def _fermer_yaml_repares(self, en_erreur: set[str]) -> None:
+        """Passe en « Corrigé » les cartes dont le fichier se lit de nouveau sans erreur."""
+        for pb in self.problemes.values():
+            if pb.get("type") != "yaml" or pb["statut"] in (ST_CORRIGE, ST_IGNORE, ST_APPLICATION):
+                continue
+            if any(f["chemin"] in en_erreur for f in pb.get("fichiers") or []):
+                continue
+            pb["statut"] = ST_CORRIGE
+            pb.pop("erreur", None)
+            persistent_notification.async_dismiss(self.hass, f"{DOMAIN}_{pb['id']}")
+
+    async def _corriger_yaml(self, appliquer: bool, notifier: bool) -> dict[str, Any]:
         racine = self.correcteur.racine
         erreurs = await self.hass.async_add_executor_job(yaml_doctor.scanner, racine)
+        self._fermer_yaml_repares({e["chemin"] for e in erreurs})
+        erreurs = [
+            e for e in erreurs if signature("syntaxe_yaml", e["relatif"]) not in self.ignores
+        ]
         bilan: dict[str, Any] = {
             "erreurs": len(erreurs), "corriges": 0, "proposes": 0,
             "non_repares": 0, "details": [],
@@ -805,7 +915,10 @@ class Moteur:
             correctif = locaux[e["chemin"]]
             source = "locale (sans IA)"
             if correctif is None:
-                correctif = await self._yaml_par_ia(e)
+                try:
+                    correctif = await self._yaml_par_ia(e)
+                except Exception:  # noqa: BLE001 - un fichier difficile ne bloque pas les autres
+                    _LOGGER.debug("Réparation par IA impossible", exc_info=True)
                 source = "par Mistral, vérifiée localement"
             if correctif is None:
                 pb["statut"] = ST_SANS
@@ -841,7 +954,8 @@ class Moteur:
             else:
                 bilan["proposes"] += 1
                 bilan["details"].append(f"🔔 {e['relatif']} ligne {e['ligne']} : correction proposée")
-                self._notifier(pb, avec_actions=True)
+                if notifier:
+                    self._notifier(pb, avec_actions=True)
         self._maj()
         return bilan
 
@@ -855,6 +969,9 @@ class Moteur:
             return False
         if pb["statut"] == ST_VERIF and not pb.get("verif_manuelle"):
             return False  # déjà en vérification après un correctif automatique
+        if pb.get("type") == "yaml":
+            self._verifier_yaml([iid])
+            return True
         minutes = max(1, int(self.opts[CONF_MANUAL_DELAY]))
         pb["statut"] = ST_VERIF
         pb["verif_manuelle"] = True
@@ -867,19 +984,38 @@ class Moteur:
         self.en_verif[pb["sig"]] = iid
         persistent_notification.async_dismiss(self.hass, f"{DOMAIN}_{iid}")
 
-        @callback
-        def _fin(_now: Any) -> None:
-            self._fin_verif_manuelle(iid)
-
-        self._desabonner.append(async_call_later(self.hass, minutes * 60, _fin))
+        self._programmer(f"verif_{iid}", minutes * 60, lambda: self._fin_verif_manuelle(iid))
         self._maj()
         return True
+
+    @callback
+    def _verifier_yaml(self, ids: list[str]) -> None:
+        """Syntaxe YAML : il suffit de relire les fichiers, sans attendre que l'erreur revienne."""
+
+        async def _relire() -> None:
+            await self.corriger_yaml(appliquer=False, notifier=False)
+            for iid in ids:
+                pb = self.problemes.get(iid)
+                if not pb:
+                    continue
+                if pb["statut"] == ST_CORRIGE:
+                    pb["corrige_main"] = True
+                    self.stats["corrections"] += 1
+                elif pb["statut"] != ST_IGNORE:
+                    ligne = (pb.get("fichiers") or [{}])[0].get("ligne")
+                    pb["erreur"] = (
+                        f"La correction n'a pas suffi : le fichier est encore en erreur (ligne {ligne})."
+                    )
+            self._maj()
+
+        self.hass.async_create_task(_relire())
 
     @callback
     def _fin_verif_manuelle(self, iid: str) -> None:
         pb = self.problemes.get(iid)
         if not pb or pb["statut"] != ST_VERIF or not pb.get("verif_manuelle"):
             return  # déjà terminée
+        self._deprogrammer(f"verif_{iid}")
         self.en_verif.pop(pb["sig"], None)
         pb.pop("verif_manuelle", None)
         pb.pop("verif_fin", None)
@@ -898,11 +1034,17 @@ class Moteur:
 
     @callback
     def tout_verifier(self) -> int:
-        n = 0
-        for pb in list(self.problemes.values()):
-            if pb["statut"] in (ST_PROPOSE, ST_ECHEC, ST_RECIDIVE, ST_SANS, ST_ERREUR_IA, ST_QUOTA, ST_FILE):
-                n += self.verifier(pb["id"])
-        return n
+        a_verifier = [
+            pb for pb in self.problemes.values()
+            if pb["statut"]
+            in (ST_PROPOSE, ST_ECHEC, ST_RECIDIVE, ST_SANS, ST_ERREUR_IA, ST_QUOTA, ST_FILE)
+        ]
+        yaml_ids = [pb["id"] for pb in a_verifier if pb.get("type") == "yaml"]
+        if yaml_ids:
+            self._verifier_yaml(yaml_ids)
+        return len(yaml_ids) + sum(
+            self.verifier(pb["id"]) for pb in a_verifier if pb.get("type") != "yaml"
+        )
 
     async def annuler(self, iid: str) -> bool:
         pb = self.problemes.get(iid)
@@ -910,6 +1052,7 @@ class Moteur:
             return False
         ok = await self.correcteur.annuler(pb.get("retour_arriere"))
         if ok:
+            self._arreter_verif(pb)
             pb["statut"] = ST_ANNULE
             pb["retour_arriere"] = None
             self._maj()
@@ -921,6 +1064,7 @@ class Moteur:
         if not pb:
             return
         self.ignores.add(pb["sig"])
+        self._arreter_verif(pb)
         pb["statut"] = ST_IGNORE
         persistent_notification.async_dismiss(self.hass, f"{DOMAIN}_{iid}")
         self._maj()
@@ -938,7 +1082,7 @@ class Moteur:
     @callback
     def reanalyser(self, iid: str) -> None:
         pb = self.problemes.get(iid)
-        if not pb or pb["statut"] in (ST_ANALYSE, ST_APPLICATION, ST_VERIF):
+        if not pb or pb["statut"] in (ST_ANALYSE, ST_APPLICATION, ST_VERIF, ST_IGNORE):
             return
         self.cle_invalide = False
         self._mettre_en_file(pb)
@@ -1001,12 +1145,17 @@ class Moteur:
         if fichiers:
             f = fichiers[0]
             message = f"📄 {f['chemin']}" + (f" (ligne {f['ligne']})" if f.get("ligne") else "") + f"\n{message}"
-        self.hass.async_create_task(
-            self.hass.services.async_call(
-                "notify", service,
-                {"title": titre, "message": message[:400], "data": data},
-            )
-        )
+
+        async def _envoyer() -> None:
+            try:
+                await self.hass.services.async_call(
+                    "notify", service,
+                    {"title": titre, "message": message[:400], "data": data},
+                )
+            except Exception as err:  # noqa: BLE001 - ne doit pas créer une nouvelle erreur au journal
+                _LOGGER.warning("Notification mobile impossible : %s", err)
+
+        self.hass.async_create_task(_envoyer())
 
     @callback
     def _notifier_resolu(self, pb: dict[str, Any]) -> None:
