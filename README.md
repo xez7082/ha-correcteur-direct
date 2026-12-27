@@ -1,5 +1,7 @@
 # 🔧 Correcteur en direct (Mistral) pour Home Assistant
 
+[![Discord](https://img.shields.io/discord/1586764429154975865?color=7289da&logo=discord&logoColor=white)](https://discord.gg/KV7V337FuM)
+
 Intégration HACS qui **surveille le journal de Home Assistant en direct** et corrige les erreurs
 avec **Mistral AI**, dès qu'elles apparaissent, sans attendre une analyse programmée.
 
